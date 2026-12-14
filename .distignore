@@ -7,10 +7,12 @@
 .editorconfig
 .php-cs-fixer.cache
 .php-cs-fixer.php
+.php-cs-fixer.dist.php
 .phpunit.result.cache
 .distignore
 
 node_modules/
+vendor/
 tests/
 tmp/
 svn/

@@ -5,46 +5,72 @@ on:
     tags:
       - 'v*'
       - '[0-9]+.[0-9]+*'
+  # Manual run: pick the release TAG as the ref. Defaults to a dry run
+  # (builds the SVN changeset and prints `svn status`, commits nothing).
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (do not commit anything to WordPress.org)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-wordpress-org
+  cancel-in-progress: false
 
 jobs:
   deploy:
     name: Deploy plugin to WordPress.org SVN
     runs-on: ubuntu-latest
+    # Secrets live in this environment; configure required reviewers on it
+    # so every release needs a manual approval.
+    environment: wordpress-org
 
     env:
-      PLUGIN_SLUG: everypay-payment-gateway
-      SVN_URL: ${{ secrets.WP_SVN_URL }}
-      SVN_USERNAME: ${{ secrets.WP_SVN_USERNAME }}
-      SVN_PASSWORD: ${{ secrets.WP_SVN_PASSWORD }}
+      SVN_URL: https://plugins.svn.wordpress.org/everypay-payment-gateway
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Validate required secrets
+      - name: Ensure the ref is a tag
         run: |
-          : "${SVN_URL:?WP_SVN_URL secret is not set}"
-          : "${SVN_USERNAME:?WP_SVN_USERNAME secret is not set}"
-          : "${SVN_PASSWORD:?WP_SVN_PASSWORD secret is not set}"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "Run this workflow on a release tag, not '$GITHUB_REF_NAME' ($GITHUB_REF_TYPE)." >&2
+            exit 1
+          fi
+
+      - name: Ensure tagged commit is on master
+        run: |
+          git fetch origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "Commit $GITHUB_SHA is not reachable from master. Refusing to publish." >&2
+            exit 1
+          fi
 
       - name: Resolve plugin version from tag
         id: version
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          if [ -z "$VERSION" ]; then
-            echo "Could not resolve version from tag '$TAG'" >&2
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "Tag '$GITHUB_REF_NAME' does not resolve to a valid version ('$VERSION')" >&2
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Deploying version: $VERSION"
+          echo "Deploying version: $VERSION (dry run: $DRY_RUN)"
 
       - name: Verify version matches readme.txt and plugin header
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          README_VERSION=$(grep -i '^Stable tag:' readme.txt | awk -F': *' '{print $2}' | tr -d '\r' | tr -d ' ')
-          HEADER_VERSION=$(grep -i '^[[:space:]]*\*[[:space:]]*Version:' everypay-payment-gateway.php | awk -F': *' '{print $2}' | tr -d '\r' | tr -d ' ')
+          README_VERSION=$(grep -i '^Stable tag:' readme.txt | head -n1 | awk -F': *' '{print $2}' | tr -d '\r' | tr -d ' ')
+          HEADER_VERSION=$(grep -i '^[[:space:]]*\*[[:space:]]*Version:' everypay-payment-gateway.php | head -n1 | awk -F': *' '{print $2}' | tr -d '\r' | tr -d ' ')
 
           echo "Tag version:    $VERSION"
           echo "readme.txt:     $README_VERSION"
@@ -59,35 +85,47 @@ jobs:
             exit 1
           fi
 
-      - name: Set up PHP
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.4'
-          coverage: none
-
-      - name: Install PHP production dependencies
-        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
-
       - name: Install SVN
         run: |
           sudo apt-get update
           sudo apt-get install -y subversion
+
+      # Done before anything is written so an existing release is never touched.
+      - name: Ensure SVN tag does not already exist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if svn info "$SVN_URL/tags/$VERSION" >/dev/null 2>&1; then
+            echo "Tag $VERSION already exists in SVN. Refusing to overwrite." >&2
+            exit 1
+          fi
+
+      - name: Validate required secrets
+        if: env.DRY_RUN != 'true'
+        env:
+          SVN_USERNAME: ${{ secrets.WP_SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.WP_SVN_PASSWORD }}
+        run: |
+          : "${SVN_USERNAME:?WP_SVN_USERNAME secret is not set}"
+          : "${SVN_PASSWORD:?WP_SVN_PASSWORD secret is not set}"
 
       - name: Checkout WordPress.org SVN repository
         run: |
           svn checkout --depth immediates "$SVN_URL" svn
           svn update --set-depth infinity svn/trunk
           svn update --set-depth immediates svn/tags
-          svn update --set-depth immediates svn/branches || true
           svn update --set-depth infinity svn/assets || true
 
       - name: Backup current trunk to namespaced branch
+        if: env.DRY_RUN != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          SVN_USERNAME: ${{ secrets.WP_SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.WP_SVN_PASSWORD }}
         run: |
           BACKUP_URL="$SVN_URL/branches/backup-trunk-$VERSION"
           if svn info "$BACKUP_URL" >/dev/null 2>&1; then
-            echo "Backup branch already exists at $BACKUP_URL — skipping."
+            echo "Backup branch already exists at $BACKUP_URL, skipping."
           else
             svn copy "$SVN_URL/trunk" "$BACKUP_URL" \
               -m "Backing up trunk before $VERSION release." \
@@ -108,35 +146,33 @@ jobs:
             rsync -rc --delete wp_org_assets/ svn/assets/
           fi
 
-      - name: Stage SVN changes
+      - name: Stage SVN changes (trunk and tag)
         working-directory: svn
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           svn add --force trunk/* --auto-props --parents --depth infinity -q
           svn add --force assets/* --auto-props --parents --depth infinity -q || true
 
-          svn status | awk '/^!/ {print $2}' | xargs -r -I{} svn rm {}
+          { svn status | grep '^!' || true; } | sed 's/^![[:space:]]*//' | while IFS= read -r f; do svn rm "$f"; done
+
+          # Tag is created in the same changeset as trunk so a release is atomic.
+          svn copy trunk "tags/$VERSION"
 
           svn status
 
-      - name: Commit trunk
+      - name: Commit trunk and tag
+        if: env.DRY_RUN != 'true'
         working-directory: svn
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          SVN_USERNAME: ${{ secrets.WP_SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.WP_SVN_PASSWORD }}
         run: |
           svn commit -m "Release version $VERSION" \
             --username "$SVN_USERNAME" --password "$SVN_PASSWORD" \
             --non-interactive --no-auth-cache
 
-      - name: Tag the release
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          TAG_URL="$SVN_URL/tags/$VERSION"
-          if svn info "$TAG_URL" >/dev/null 2>&1; then
-            echo "Tag $VERSION already exists in SVN — skipping." >&2
-            exit 1
-          fi
-          svn copy "$SVN_URL/trunk" "$TAG_URL" \
-            -m "Tagging version $VERSION" \
-            --username "$SVN_USERNAME" --password "$SVN_PASSWORD" \
-            --non-interactive --no-auth-cache
+      - name: Dry run summary
+        if: env.DRY_RUN == 'true'
+        run: echo "Dry run - nothing was committed to WordPress.org. Review the svn status above."
