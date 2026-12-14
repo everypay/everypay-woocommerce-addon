@@ -259,39 +259,54 @@ function everypay_find_order_by_iris_reference(string $token = '', string $md = 
     }
 
     if ($token) {
-        $orders = wc_get_orders([
-            'limit' => 1,
-            'meta_key' => 'everypay_source_token',
-            'meta_value' => $token,
-            'post_status' => $statuses,
-        ]);
+        // The source token is unique per IRIS session, so it is the only unambiguous key.
+        foreach (['everypay_source_token', 'everypay_iris_session_token', 'everypay_payment_token'] as $meta_key) {
+            $orders = wc_get_orders([
+                'limit' => 1,
+                'meta_key' => $meta_key,
+                'meta_value' => $token,
+                'post_status' => $statuses,
+            ]);
 
-        if (!empty($orders)) {
-            return $orders[0];
-        }
-
-        $orders = wc_get_orders([
-            'limit' => 1,
-            'meta_key' => 'everypay_payment_token',
-            'meta_value' => $token,
-            'post_status' => $statuses,
-        ]);
-
-        if (!empty($orders)) {
-            return $orders[0];
+            if (!empty($orders)) {
+                return $orders[0];
+            }
         }
     }
 
     if ($md) {
+        // The md reference is NOT unique: it is session scoped and can be shared by several
+        // orders of the same shopper. Pick the order that can still receive this payment.
         $orders = wc_get_orders([
-            'limit' => 1,
+            'limit' => 20,
             'meta_key' => 'everypay_iris_md',
             'meta_value' => $md,
             'post_status' => $statuses,
+            'orderby' => 'date',
+            'order' => 'DESC',
         ]);
 
-        if (!empty($orders)) {
-            return $orders[0];
+        $fallback = null;
+        foreach ($orders as $candidate) {
+            if (!$candidate instanceof WC_Order) {
+                continue;
+            }
+
+            // An order already bound to a different source belongs to another payment.
+            $bound_token = (string) $candidate->get_meta('everypay_source_token');
+            if ($token !== '' && $bound_token !== '' && !hash_equals($bound_token, $token)) {
+                continue;
+            }
+
+            if (!$candidate->is_paid()) {
+                return $candidate;
+            }
+
+            $fallback = $fallback ?? $candidate;
+        }
+
+        if ($fallback instanceof WC_Order) {
+            return $fallback;
         }
 
         $order_id = everypay_extract_iris_order_id($md);
@@ -307,6 +322,62 @@ function everypay_find_order_by_iris_reference(string $token = '', string $md = 
     }
 
     return null;
+}
+
+/**
+ * The IRIS session signature is base64("callback_url|source_token|base64(md)").
+ * Returns the source token (src_...) or an empty string when it cannot be read.
+ */
+function everypay_extract_iris_source_token_from_signature(string $signature): string
+{
+    $decoded = base64_decode($signature, true);
+    if ($decoded === false) {
+        return '';
+    }
+
+    $parts = explode('|', $decoded);
+    $token = isset($parts[1]) ? trim($parts[1]) : '';
+
+    return strpos($token, 'src_') === 0 ? sanitize_text_field($token) : '';
+}
+
+/**
+ * Serialises the callback and the webhook of one order. Both are sent for the same
+ * payment, almost at the same time, and each one creates the EveryPay payment.
+ * Without a lock the loser is rejected ("source already used") and marks a paid order as failed.
+ */
+function everypay_acquire_iris_order_lock(int $order_id, int $timeout = 15): void
+{
+    global $wpdb;
+
+    if (!isset($wpdb) || $order_id <= 0) {
+        return;
+    }
+
+    $lock_name = 'everypay_iris_' . $wpdb->prefix . $order_id;
+    $acquired = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock_name, $timeout));
+
+    if ((string) $acquired === '1') {
+        register_shutdown_function(static function () use ($wpdb, $lock_name) {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock_name));
+        });
+    }
+}
+
+function everypay_refresh_order(WC_Order $order): WC_Order
+{
+    $order_id = $order->get_id();
+
+    // wc_get_order() may return an object cached earlier in this request, so build a new one
+    // to read the current state from the database.
+    try {
+        $order_class = get_class($order);
+        $fresh = new $order_class($order_id);
+    } catch (Throwable $exception) {
+        return $order;
+    }
+
+    return $fresh instanceof WC_Order && $fresh->get_id() === $order_id ? $fresh : $order;
 }
 
 function everypay_get_current_checkout_order()
@@ -614,8 +685,24 @@ function everypay_maybe_handle_iris_webhook_route()
         return;
     }
 
-    $input = \file_get_contents('php://input');
-    $data = \json_decode($input, true, 512, JSON_THROW_ON_ERROR);
+    $input = (string) \file_get_contents('php://input');
+    $data = json_decode($input, true);
+
+    // Tolerate a double encoded JSON body.
+    if (is_string($data)) {
+        $data = json_decode($data, true);
+    }
+
+    // Tolerate a form encoded body.
+    if (!is_array($data) && !empty($_POST) && is_array($_POST)) {
+        $data = $_POST;
+    }
+
+    if (!is_array($data)) {
+        everypay_send_iris_json_response(false, ['message' => 'Invalid webhook payload.'], 400);
+        exit;
+    }
+
     everypay_handle_iris_callback_request($data, false);
     exit;
 }
@@ -747,9 +834,10 @@ function everypay_handle_iris_callback_request(array $requestData, bool $redirec
         return;
     }
 
-    $payload_array = json_decode($payload_json, true, 512, JSON_THROW_ON_ERROR);
+    $payload_array = json_decode($payload_json, true);
     if (!is_array($payload_array)) {
-        $payload_array = [];
+        everypay_send_iris_json_response(false, ['message' => 'Invalid hash payload.'], 400);
+        return;
     }
 
     $data_to_store = [
@@ -781,6 +869,18 @@ function everypay_handle_iris_callback_request(array $requestData, bool $redirec
         $order = everypay_find_order_by_iris_reference_with_retry($token, $md);
 
         if ($order instanceof WC_Order) {
+            // Callback and webhook race for the same payment: serialise them per order and
+            // re-read the order so the loser sees the winner's result instead of paying twice.
+            everypay_acquire_iris_order_lock($order->get_id());
+            $order = everypay_refresh_order($order);
+
+            // A paid order must never be downgraded by a late error notification
+            // (e.g. a second abandoned attempt that expired or was cancelled).
+            if ($has_error && $order->is_paid()) {
+                $order->add_order_note('Everypay IRIS error notification ignored: the order is already paid. ' . $error_message);
+                $has_error = false;
+            }
+
             if ($md && !$order->get_meta('everypay_iris_md')) {
                 $order->update_meta_data('everypay_iris_md', $md);
             }
@@ -890,6 +990,13 @@ function everypay_handle_iris_callback_request(array $requestData, bool $redirec
                 } catch (Exception $payment_exception) {
                     $has_error = true;
                     $error_message = $payment_exception->getMessage();
+
+                    // The payment may have been created by a concurrent request in the meantime.
+                    $order = everypay_refresh_order($order);
+                    if ($order->is_paid()) {
+                        $has_error = false;
+                        $error_message = '';
+                    }
 
                     try {
                         if (!class_exists('WC_Everypay_Repository')) {
@@ -1045,25 +1152,18 @@ function everypay_create_iris_session()
             $requested_md = everypay_get_iris_reference(0, true);
         }
 
+        $checkout_order = null;
+
         if (!empty($requested_md)) {
             $params['md'] = $requested_md;
 
             $checkout_order = everypay_ensure_checkout_order();
             if ($checkout_order instanceof WC_Order) {
+                // Every session sends its own md to EveryPay, and the webhook echoes that md back.
+                // Keep the order on the md of the latest session; earlier sessions are matched by token.
                 $saved_reference = (string) $checkout_order->get_meta('everypay_iris_md');
-                $requested_order_id = everypay_extract_iris_order_id($requested_md);
-                $should_update_reference = $saved_reference === '';
 
-                if (
-                    !$should_update_reference
-                    && $requested_order_id > 0
-                    && $requested_order_id === (int) $checkout_order->get_id()
-                    && !hash_equals($saved_reference, $requested_md)
-                ) {
-                    $should_update_reference = true;
-                }
-
-                if ($should_update_reference) {
+                if ($saved_reference === '' || !hash_equals($saved_reference, $requested_md)) {
                     $checkout_order->update_meta_data('everypay_iris_md', $requested_md);
                     $checkout_order->save();
                 }
@@ -1105,6 +1205,25 @@ function everypay_create_iris_session()
             'signature' => $response['body']['signature'] ?? '',
             'uuid' => $response['body']['uuid'] ?? ($params['uuid'] ?? ''),
         ];
+
+        // Remember which source belongs to this order. If the shopper closes the bank window the
+        // callback never runs and the webhook can only match the order through this token.
+        if ($checkout_order instanceof WC_Order) {
+            $source_token = everypay_extract_iris_source_token_from_signature((string) $data['signature']);
+            if ($source_token !== '') {
+                $already_bound = false;
+                foreach ($checkout_order->get_meta_data() as $meta) {
+                    if ($meta->key === 'everypay_iris_session_token' && (string) $meta->value === $source_token) {
+                        $already_bound = true;
+                        break;
+                    }
+                }
+                if (!$already_bound) {
+                    $checkout_order->add_meta_data('everypay_iris_session_token', $source_token, false);
+                    $checkout_order->save();
+                }
+            }
+        }
 
         wp_send_json_success($data);
     } catch (Exception $exception) {
