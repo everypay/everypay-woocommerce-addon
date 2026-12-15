@@ -4,7 +4,7 @@ Tags: everypay, 3ds, credit card, debit card, payment gateway, payments, payment
 Requires at least: 5.0
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 3.9
+Stable tag: 3.11
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 Author: Everypay S.A.
@@ -57,3 +57,8 @@ when installation of the new update is complete, deactivate and activate the plu
 8. Upon refunds the items are not restocked automatically
 9. This plugin supports tokenization
 10. IRIS payments can be toggled on/off from the gateway settings, follow the sandbox mode configured for EveryPay, and use the built-in `/everypay-iris-callback/` endpoint.
+
+== Changelog ==
+
+= 3.11 =
+* Fix: the IRIS webhook now reads the JSON body sent by EveryPay, so orders are marked as paid even when the customer closes the window before returning to the shop. Versions 3.9 and the WordPress.org 3.10 package answered 400 "Missing hash" and left such orders pending.
