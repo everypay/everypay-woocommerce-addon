@@ -62,3 +62,33 @@ when installation of the new update is complete, deactivate and activate the plu
 
 = 3.11 =
 * Fix: the IRIS webhook now reads the JSON body sent by EveryPay, so orders are marked as paid even when the customer closes the window before returning to the shop. Versions 3.9 and the WordPress.org 3.10 package answered 400 "Missing hash" and left such orders pending.
+
+= 3.10 - 2026-06-30 =
+* Error handling — Orders are no longer deleted after a payment failure; errors are handled gracefully instead.
+* Tokenization table — Removed foreign key constraint from tokenization table to resolve DB engine compatibility issues.
+
+= 3.9 - 2026-05-05 =
+* Gutenberg Fixes & IRIS Webhook Addition
+
+= 3.8 - 2025-11-26 =
+* Support Iris
+
+= 3.7 - 2025-05-14 =
+* Support Google Pay, Apple Pay
+
+= 3.6 - 2024-09-03 =
+* Visa requirements
+
+= 3.5 - 2021-04-20 =
+* Polylang removed.
+
+= 3.4 - 2021-04-01 =
+* Added check for whether the everypay loader exists.
+* Added check for whether billing address exists on payload creation.
+
+= 3.3 - 2021-02-19 =
+* New - Javascript element handling improvements
+
+= 3.0 - 2021-01-26 =
+* New - Tokenization added
+* New - Database error logging added
