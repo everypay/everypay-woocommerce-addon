@@ -1,10 +1,9 @@
 name: Deploy to WordPress.org
 
 on:
-  push:
-    tags:
-      - 'v*'
-      - '[0-9]+.[0-9]+*'
+  # Publishing a GitHub Release (which creates its tag) triggers the deploy.
+  release:
+    types: [published]
   # Manual run: pick the release TAG as the ref. Defaults to a dry run
   # (builds the SVN changeset and prints `svn status`, commits nothing).
   workflow_dispatch:
@@ -25,6 +24,8 @@ jobs:
   deploy:
     name: Deploy plugin to WordPress.org SVN
     runs-on: ubuntu-latest
+    # Pre-releases are never published to WordPress.org.
+    if: github.event_name != 'release' || !github.event.release.prerelease
     # Secrets live in this environment; configure required reviewers on it
     # so every release needs a manual approval.
     environment: wordpress-org
